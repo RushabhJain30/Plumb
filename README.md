@@ -25,15 +25,21 @@ I am building this step by step and keeping this table honest.
 
 ## How it works
 
-```
-ticket -> classify -> find similar tickets and runbooks -> suggest fix
-       -> confident and allowed?  yes: propose action (needs approval) -> mock ERP
-                                  no:  human review queue
-```
+## Architecture
 
-The decision step is plain code, not the LLM, so text inside a ticket cannot change the rules.
+![Plumb architecture](docs/images/architecture.png)
 
-Full design, diagrams, data model, safety notes and evaluation plan: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
+## Flow of one ticket
+
+![Plumb ticket flow](docs/images/ticket-flow.png)
+
+## Decision rules
+
+The decision step is plain code, not the LLM.
+
+![Plumb decision rules](docs/images/decision-rules.png)
+
+More detail, the data model and the safety notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Tech stack
 
