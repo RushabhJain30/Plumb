@@ -1,6 +1,8 @@
 import os
+from collections import Counter
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from backend.actions import ActionStore, extract_params
@@ -12,6 +14,10 @@ from backend.review_queue import ReviewQueue
 from backend.triage import triage
 
 app = FastAPI(title="Plumb")
+# The dashboard (a different port) is allowed to call this API. Local development only.
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                   allow_methods=["*"], allow_headers=["*"])
+metrics = Counter()   # how many tickets went each way since the server started
 retriever = Retriever()
 queue = ReviewQueue("plumb_queue.db")
 erp = MockERP.seed_from_csv(DATA / "tickets.csv")
@@ -45,12 +51,30 @@ def health():
     return {"status": "ok"}
 
 
+def run_pipeline(subject, body):
+    """classify -> suggest -> decide, count it, queue it if a human is needed, propose an ERP action if safe."""
+    result = triage(retriever, subject, body, provider, llm_client)
+    action = result["decision"]["action"]
+    metrics["total"] += 1
+    metrics[action] += 1
+    if action != "auto_suggest":
+        result["queue_id"] = queue.add(result)
+        result["proposed_action"] = None
+        result["action_note"] = "not auto_suggest: a human must handle this ticket"
+        return result
+    runbook = result["suggestion"]["sources"][0]["id"]
+    name, params, why = extract_params(runbook, subject + " " + body)
+    if name is None:
+        result["proposed_action"], result["action_note"] = None, why
+    else:
+        result["proposed_action"] = {"id": actions.propose(subject, body, name, params),
+                                     "name": name, "params": params, "status": "proposed"}
+    return result
+
+
 @app.post("/triage")
 def post_triage(ticket: TicketIn):
-    result = triage(retriever, ticket.subject, ticket.body, provider, llm_client)
-    if result["decision"]["action"] != "auto_suggest":
-        result["queue_id"] = queue.add(result)
-    return result
+    return run_pipeline(ticket.subject, ticket.body)
 
 
 @app.get("/queue")
@@ -76,19 +100,11 @@ def review(item_id: int, body: ReviewIn):
 
 @app.post("/actions/propose")
 def propose_action(ticket: TicketIn):
-    """Triage the ticket and, only if it is safe, PROPOSE an ERP action. Nothing is executed."""
-    result = triage(retriever, ticket.subject, ticket.body, provider, llm_client)
-    out = {"decision": result["decision"], "sources": result["suggestion"]["sources"], "action": None}
-    if result["decision"]["action"] != "auto_suggest":
-        out["reason"] = "not auto_suggest: a human must handle this ticket"
-        return out
-    runbook = result["suggestion"]["sources"][0]["id"]
-    action, params, why = extract_params(runbook, ticket.subject + " " + ticket.body)
-    if action is None:
-        out["reason"] = why
-        return out
-    out["action"] = {"id": actions.propose(ticket.subject, ticket.body, action, params),
-                     "name": action, "params": params, "status": "proposed"}
+    """Same pipeline as /triage, returned in a compact form. Nothing is executed."""
+    r = run_pipeline(ticket.subject, ticket.body)
+    out = {"decision": r["decision"], "sources": r["suggestion"]["sources"], "action": r["proposed_action"]}
+    if r["proposed_action"] is None:
+        out["reason"] = r["action_note"]
     return out
 
 
@@ -122,3 +138,22 @@ def erp_state():
     return {"users": {u: {**v, "roles": sorted(v["roles"])} for u, v in erp.users.items() if
                       v["must_change_password"] or v["roles"] or v["locked"]},
             "purchase_orders_released": [p for p, v in erp.pos.items() if v["status"] == "released"]}
+
+
+@app.get("/runbooks")
+def list_runbooks():
+    return sorted(r["key"] for r in retriever.runbooks)
+
+
+@app.get("/metrics")
+def get_metrics():
+    total = metrics["total"]
+    pct = lambda n: round(100 * n / total, 1) if total else 0.0
+    by_status = Counter(a["status"] for a in actions.list())
+    return {"total": total,
+            "auto_suggest": metrics["auto_suggest"], "human_review": metrics["human_review"],
+            "escalate": metrics["escalate"],
+            "auto_suggest_pct": pct(metrics["auto_suggest"]), "human_review_pct": pct(metrics["human_review"]),
+            "escalate_pct": pct(metrics["escalate"]),
+            "queue_pending": len(queue.pending()),
+            "actions": {k: by_status[k] for k in ("proposed", "resolved", "failed", "rejected")}}
