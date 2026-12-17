@@ -1,9 +1,13 @@
+import os
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from backend.actions import ActionStore, extract_params
 from backend.erp import MockERP
+from backend.llm import OllamaClient
 from backend.retriever import DATA, Retriever
+from backend.suggester import OllamaProvider
 from backend.review_queue import ReviewQueue
 from backend.triage import triage
 
@@ -12,6 +16,13 @@ retriever = Retriever()
 queue = ReviewQueue("plumb_queue.db")
 erp = MockERP.seed_from_csv(DATA / "tickets.csv")
 actions = ActionStore("plumb_actions.db")
+
+# PLUMB_LLM=suggest -> local LLM writes the suggestion text (output is filtered). Classifier stays rules.
+# PLUMB_LLM=full    -> LLM also proposes module/type. On our held-out test a 3B model was WORSE than the
+#                      rules (see docs/results.md), so this is off by default.
+LLM_MODE = os.environ.get("PLUMB_LLM", "")
+provider = OllamaProvider() if LLM_MODE in ("suggest", "full", "ollama") else None
+llm_client = OllamaClient() if LLM_MODE in ("full", "ollama") else None
 
 
 class TicketIn(BaseModel):
@@ -36,7 +47,7 @@ def health():
 
 @app.post("/triage")
 def post_triage(ticket: TicketIn):
-    result = triage(retriever, ticket.subject, ticket.body)
+    result = triage(retriever, ticket.subject, ticket.body, provider, llm_client)
     if result["decision"]["action"] != "auto_suggest":
         result["queue_id"] = queue.add(result)
     return result
@@ -66,7 +77,7 @@ def review(item_id: int, body: ReviewIn):
 @app.post("/actions/propose")
 def propose_action(ticket: TicketIn):
     """Triage the ticket and, only if it is safe, PROPOSE an ERP action. Nothing is executed."""
-    result = triage(retriever, ticket.subject, ticket.body)
+    result = triage(retriever, ticket.subject, ticket.body, provider, llm_client)
     out = {"decision": result["decision"], "sources": result["suggestion"]["sources"], "action": None}
     if result["decision"]["action"] != "auto_suggest":
         out["reason"] = "not auto_suggest: a human must handle this ticket"

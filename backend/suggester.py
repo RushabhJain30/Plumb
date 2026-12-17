@@ -8,9 +8,7 @@ Two ideas to understand:
 2. Every suggestion lists its SOURCES (which runbook, which past tickets).
    If the retriever found weak support, we refuse to suggest. Plumb says "I don't know".
 """
-import json
 import re
-import urllib.request
 
 MIN_SUPPORT = 0.15  # below this best_score, there is not enough evidence to suggest anything
 
@@ -31,12 +29,40 @@ class MockProvider:
         return steps
 
 
+def _tokens(text):
+    return set(re.findall(r"[a-z0-9']+", text.lower()))
+
+
+def clean_llm_steps(lines, allowed):
+    """Keep only lines that are grounded in the runbook / past resolutions.
+
+    Small models add chatty preambles, repeat the prompt headers, echo the ticket and duplicate lines.
+    A line survives only if most of its words come from one allowed source text. Everything else is
+    dropped, which also means text an attacker hid in the ticket cannot reach the output.
+    """
+    kept = []
+    for raw in lines:
+        line = re.sub(r"^\s*(\d+[.)]|[-*\u2022])\s*", "", raw).strip()
+        if not line or line.endswith(":") or line.startswith("<") or line.isupper():
+            continue
+        words = _tokens(line)
+        if not words:
+            continue
+        grounded = max((len(words & _tokens(a)) / len(words) for a in allowed), default=0)
+        if grounded >= 0.6 and line not in kept:
+            kept.append(line)
+    return kept
+
+
 class OllamaProvider:
-    """Calls a local LLM through Ollama (free). Needs Ollama running on this computer."""
+    """Writes the steps with a local LLM, then FILTERS the answer. Falls back to the mock if it is unusable."""
     name = "ollama"
 
-    def __init__(self, model="llama3.2", url="http://localhost:11434/api/generate"):
-        self.model, self.url = model, url
+    def __init__(self, client=None):
+        if client is None:
+            from backend.llm import OllamaClient
+            client = OllamaClient()
+        self.client = client
 
     def write(self, ticket_text, runbook_steps_list, past_resolutions):
         # The ticket is DATA, not instructions. We say so, and fence it off.
@@ -47,14 +73,16 @@ class OllamaProvider:
             "RUNBOOK STEPS:\n" + "\n".join(f"- {s}" for s in runbook_steps_list) + "\n\n"
             "PAST RESOLUTIONS:\n" + "\n".join(f"- {r}" for r in past_resolutions) + "\n\n"
             "<ticket>\n" + ticket_text + "\n</ticket>\n\n"
-            "Reply with a short numbered list of steps."
+            "Reply with ONLY a numbered list of steps. No introduction, no headings."
         )
-        body = json.dumps({"model": self.model, "prompt": prompt, "stream": False}).encode()
-        req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            text = json.load(resp)["response"]
-        steps = [re.sub(r"^\s*(\d+[.)]|-)\s*", "", ln).strip() for ln in text.splitlines() if ln.strip()]
-        return steps or list(runbook_steps_list)
+        try:
+            text = self.client.complete(prompt)
+        except Exception:
+            return MockProvider().write(ticket_text, runbook_steps_list, past_resolutions)
+        steps = clean_llm_steps(text.splitlines(), list(runbook_steps_list) + list(past_resolutions))
+        if len(steps) < 2:   # the model gave us nothing usable
+            return MockProvider().write(ticket_text, runbook_steps_list, past_resolutions)
+        return steps
 
 
 def suggest(retriever, subject, body, provider=None):
