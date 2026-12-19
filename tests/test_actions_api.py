@@ -37,3 +37,20 @@ def test_vague_ticket_proposes_nothing():
     fresh()
     p = client.post("/actions/propose", json={"subject": "Issue", "body": "please check"}).json()
     assert p["action"] is None
+
+
+def test_triage_returns_proposed_action_and_metrics_count_it():
+    fresh()
+    main.queue = main.ReviewQueue()
+    main.metrics.clear()
+    t = {"subject": "Password expired", "body": "my password has expired and the new one is not accepted. id EMP324"}
+    r = client.post("/triage", json=t).json()
+    assert r["proposed_action"]["name"] == "reset_password"
+    client.post("/triage", json={"subject": "Issue", "body": "please check"})
+    m = client.get("/metrics").json()
+    assert m["total"] == 2 and m["auto_suggest"] == 1 and m["queue_pending"] == 1
+    assert m["actions"]["proposed"] == 1 and m["auto_suggest_pct"] == 50.0
+
+
+def test_runbooks_endpoint_lists_keys():
+    assert "password_reset" in client.get("/runbooks").json()

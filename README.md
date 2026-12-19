@@ -2,71 +2,106 @@
 
 **AI triage for enterprise support tickets, with a human in the loop.**
 
-Plumb reads a support ticket, works out what kind of problem it is, finds similar past tickets and runbooks, suggests a fix with sources, and, for a small set of safe request types, proposes an action that a person must approve. Unclear tickets go to a human review queue, and the corrections feed back into the knowledge base.
+Plumb reads an ERP support ticket, works out the module, priority and type, finds similar past tickets and runbooks, and suggests a fix that cites its sources. For a small set of safe request types it proposes an action on a mock ERP, and a person has to approve it. Anything unclear or urgent goes to a review queue instead of being guessed at, and a human correction is added to the knowledge base.
 
-> **All data in this project is synthetic.** No real company, client, system or person is represented, and the ERP system is a small mock service.
+> **All data is synthetic and the ERP is a mock.** No real company, client, system or person is represented. The results below show that the system behaves as designed; they do not predict performance on real tickets.
 
-## Status: work in progress
+![Plumb demo: triage, approval, review queue and escalation](docs/img/plumb_demo.gif)
 
-I am building this step by step and keeping this table honest.
+## What it does
 
-| Step | What | Status |
-|---|---|---|
-| 1 | Project setup, `/health` API, first test | Done |
-| 2 | Synthetic tickets (200) and runbooks (15) | Done |
-| 3 | Ticket classifier (rules, then LLM) | Next |
-| 4 | Retriever (TF-IDF) | Planned |
-| 5 | Suggested fixes with sources | Planned |
-| 6 | Decision engine, review queue, approval step | Planned |
-| 7 | Mock ERP and action executor | Planned |
-| 8 | Accuracy report on held-out tickets | Planned |
-| 9 | TypeScript dashboard | Planned |
-| 10 | Demo and write-up | Planned |
+1. **Classify** the ticket (module, priority, type) with a confidence score.
+2. **Retrieve** similar past tickets and runbooks (TF-IDF and cosine similarity).
+3. **Suggest** fix steps and list the sources they came from. If the evidence is weak, it says so instead of inventing an answer.
+4. **Decide**, in plain code and not with an LLM: escalate (P1), send to a human, or auto-suggest.
+5. **Act, only after approval**: password reset, role assignment or purchase-order release on the mock ERP. A ticket counts as resolved only after the ERP confirms the change.
 
-## How it works
+![Architecture](docs/img/architecture.png)
 
-## Architecture
+## Results
 
-![Plumb architecture](docs/images/architecture.png)
+Measured on **60 held-out tickets** that were never used for retrieval, tuning or choosing thresholds (the other 140 are the knowledge base). Clear and vague tickets are reported separately because the average hides the story.
 
-## Flow of one ticket
+| Check | Result |
+|---|---|
+| Retrieval: correct runbook found, clear tickets (n=46) | **100%** |
+| Retrieval: correct runbook found, vague tickets (n=14) | 7% |
+| Classifier on clear tickets: priority / type / module | 100% / 100% / 89% |
+| Decision engine: auto-suggest / human review / escalate | 63% / 25% / 12% |
+| Auto-suggested tickets with the correct runbook | 100% (38 of 38) |
+| Vague tickets that were auto-handled | 0 |
+| ERP actions: wrong actions executed | 0 (2 proposed, 2 confirmed by the ERP) |
+| Local LLM classifier (Llama 3.2 3B) vs rules, module and type | 30% vs 72%, so rules stay the default |
 
-![Plumb ticket flow](docs/images/ticket-flow.png)
+The vague-ticket result is the point: with nothing to match on, retrieval fails, and Plumb treats that as a reason to ask a person. Full tables, the module errors I found and the limitations are in **[docs/results.md](docs/results.md)**. Design, data model and interview notes are in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-## Decision rules
+## Safety design
 
-The decision step is plain code, not the LLM.
+- The action comes from an **allow-list** chosen by the retrieved runbook, never from ticket text.
+- Parameters (user id, role, PO number) are extracted with strict patterns. Missing or ambiguous values mean no proposal.
+- A proposal changes nothing. A human approves each action, and an action cannot be approved twice.
+- **Resolved only after the ERP confirms** by an independent read-back. Every step is in an audit trail.
+- Ticket text is treated as untrusted data. An injected instruction cannot trigger an action, and LLM-written suggestions are filtered so only lines grounded in the runbook survive.
 
-![Plumb decision rules](docs/images/decision-rules.png)
+## Dashboard
 
-More detail, the data model and the safety notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+![Dashboard](docs/img/dashboard.png)
 
 ## Tech stack
 
-Python, FastAPI, SQLite, scikit-learn (TF-IDF), Ollama (local Llama 3, switchable), React + TypeScript, pytest.
+Python, FastAPI, SQLite, scikit-learn (TF-IDF), React, TypeScript, Vite, pytest. Optional local LLM through Ollama.
 
-## Run it (current state)
+## Run it
+
+**Backend** (Python 3.11+):
 
 ```bash
 python -m venv .venv
-# Windows PowerShell:  .venv\Scripts\Activate.ps1
-# Mac / Linux:         source .venv/bin/activate
+# Windows PowerShell:  .venv\Scripts\Activate.ps1      Mac / Linux:  source .venv/bin/activate
+pip install fastapi "uvicorn[standard]" scikit-learn httpx pytest
 
-pip install fastapi "uvicorn[standard]" pytest
-
-python generate_data.py          # creates data/tickets.csv and data/runbooks/
-uvicorn backend.main:app --reload
-# open http://127.0.0.1:8000/health  and  http://127.0.0.1:8000/docs
-pytest
+python generate_data.py                 # creates data/tickets.csv and data/runbooks/
+python -m pytest                        # 46 tests
+uvicorn backend.main:app --reload       # API at http://127.0.0.1:8000  (docs at /docs)
 ```
 
-## Data
+**Dashboard** (Node 20+), in a second terminal:
 
-`generate_data.py` creates 200 synthetic tickets (140 for the knowledge base, 60 held out for evaluation) and 15 runbooks. About a quarter of the tickets are deliberately vague. The data is reproducible: the same seed gives the same files.
+```bash
+cd frontend
+npm install
+npm run dev                             # http://localhost:5173
+```
 
-## Evaluation (planned)
+**Reproduce the results:**
 
-Accuracy will be measured only on the 60 held-out tickets that the system never uses for retrieval or tuning. Results, including failures, will go in `docs/results.md`.
+```bash
+python -m backend.evaluate_classifier
+python -m backend.evaluate_retriever
+python -m backend.evaluate_decision
+python -m backend.evaluate_actions
+python -m backend.evaluate_llm          # needs Ollama running with a model pulled
+```
+
+**Optional local LLM:** install [Ollama](https://ollama.com), pull a small model, then set `PLUMB_MODEL` to its name and `PLUMB_LLM=suggest` before starting the backend. The LLM then only writes the suggestion text (filtered). `PLUMB_LLM=full` also lets it classify, but it scored lower than the rules in my test, so it is off by default.
+
+## Project layout
+
+```
+backend/      classifier, retriever, suggester, decision engine, review queue, mock ERP, actions, API
+frontend/     React + TypeScript dashboard
+data/         synthetic tickets and runbooks (generated by generate_data.py, seed 42)
+tests/        46 pytest tests
+docs/         results report, architecture, images
+```
+
+## Limitations
+
+- Synthetic, templated data. The 100% figures on clear tickets reflect how regular the templates are.
+- Small samples: 60 evaluation tickets, and only 6 of them belong to a runbook that has an automated action.
+- The classifier is keyword-based and confuses modules that share vocabulary (for example "Cannot create delivery").
+- The ERP is an in-memory simulation, not SAP.
+- The metrics tiles on the dashboard count the current session only.
 
 ## Author
 
